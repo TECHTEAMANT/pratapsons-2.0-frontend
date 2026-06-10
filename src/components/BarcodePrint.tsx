@@ -1,0 +1,968 @@
+import { useState, useEffect } from 'react';
+import { supabase } from '../lib/supabase';
+import { Barcode as BarcodeIcon, Search, Printer, RefreshCw, Download } from 'lucide-react';
+import { generateBarcodeDataURL } from '../utils/barcodeGenerator';
+import { encodeCostForVendor } from '../utils/costEncoding';
+
+const ENABLE_BARCODE_PRINT_AUDIT_LOGS = true;
+
+/**
+ * Normalize a barcode batch record from the API into the shape BarcodePrint expects.
+ * The backend returns TypeORM entities where relations are nested objects (product_group, size, color, vendor).
+ * This helper ensures all fields are consistently accessible regardless of the data source.
+ */
+function normalizeBatch(batch: any, overrides: Record<string, any> = {}): any {
+  // Relations can come as nested objects (TypeORM) or as sub-objects from the shim select
+  const pg = batch.product_group || {};
+  const sz = batch.size || {};
+  const cl = batch.color || {};
+  const vd = batch.vendor || {};
+
+  return {
+    ...batch,
+    barcode_id: batch.barcode_alias_8digit || batch.barcode_id || '',
+    product_group: {
+      id: pg.id || batch.product_group_id || '',
+      name: pg.name || '',
+      group_code: pg.group_code || '',
+      hsn_code: pg.hsn_code || batch.hsn_code || '',
+    },
+    size: {
+      id: sz.id || batch.size_id || '',
+      name: sz.name || '',
+      size_code: sz.size_code || '',
+    },
+    color: {
+      id: cl.id || batch.color_id || '',
+      name: cl.name || '',
+      color_code: cl.color_code || '',
+    },
+    vendor: {
+      id: vd.id || batch.vendor_id || '',
+      name: vd.name || '',
+      vendor_code: vd.vendor_code || batch.vendor_code || '',
+    },
+    mrp: Number(batch.mrp) || 0,
+    cost_actual: Number(batch.cost_actual) || 0,
+    ...overrides,
+  };
+}
+
+export default function BarcodePrint() {
+  const [searchTerm, setSearchTerm] = useState('');
+  const [items, setItems] = useState<any[]>([]);
+  const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
+  const [loading, setLoading] = useState(false);
+  const [printSize, setPrintSize] = useState<'small' | 'medium' | 'large'>('small');
+  const [poData, setPOData] = useState<any>(null);
+  const [selectedSizeFilter, setSelectedSizeFilter] = useState<string>('all');
+  const [availableSizes, setAvailableSizes] = useState<any[]>([]);
+  const [autoPrint, setAutoPrint] = useState(false);
+  const [autoPrintTriggered, setAutoPrintTriggered] = useState(false);
+
+  useEffect(() => {
+    const hash = window.location.hash;
+    const params = new URLSearchParams(hash.split('?')[1] || '');
+    const poId = params.get('po_id');
+    const invoice = params.get('invoice');
+    const order = params.get('order');
+    const barcodeId = params.get('barcode_id');
+    const batchId = params.get('batch_id');
+    const quantity = params.get('quantity');
+    const alias = params.get('alias') || '';
+    const design = params.get('design') || '';
+    const mrp = params.get('mrp') || '0';
+    const product = params.get('product') || '';
+    const groupCode = params.get('group_code') || '';
+    const color = params.get('color') || '';
+    const size = params.get('size') || '';
+    const costActual = params.get('cost_actual') || '';
+    const vendorCode = params.get('vendor_code') || '';
+    const discountType = params.get('discount_type') || '';
+    const discountValue = params.get('discount_value') || '';
+    const auto = params.get('auto') || '';
+    setAutoPrint(auto === '1' || auto.toLowerCase() === 'true');
+
+    if (poId) {
+      loadPOItems(poId, invoice || '', order || '');
+    } else if (batchId) {
+      loadBatchItems(
+        batchId, 
+        parseInt(quantity || '1', 10), 
+        alias, 
+        design, 
+        mrp, 
+        product, 
+        color, 
+        size, 
+        vendorCode, 
+        discountType, 
+        discountValue, 
+        groupCode, 
+        costActual
+      );
+    } else if (barcodeId) {
+      loadSingleItem(barcodeId, parseInt(quantity || '1', 10));
+    } else {
+      loadItems();
+    }
+  }, []);
+
+  useEffect(() => {
+    const uniqueSizes = Array.from(
+      new Set(items.map(item => item.size?.name).filter(Boolean))
+    ).map(name => {
+      const item = items.find(i => i.size?.name === name);
+      return {
+        name,
+        id: item?.size?.id || item?.size_id,
+      };
+    });
+    setAvailableSizes(uniqueSizes);
+  }, [items]);
+
+  useEffect(() => {
+    if (autoPrint && !autoPrintTriggered && items.length > 0 && selectedItems.size > 0) {
+      setAutoPrintTriggered(true);
+      // Defer slightly to ensure DOM is ready
+      setTimeout(() => handlePrint(), 0);
+    }
+  }, [autoPrint, autoPrintTriggered, items, selectedItems]);
+
+  const loadPOItems = async (poId: string, invoiceNumber: string, orderNumber: string) => {
+    setLoading(true);
+    try {
+      const { data: po, error: poError } = await supabase
+        .from('purchase_orders')
+        .select(`
+          *,
+          vendor(*)
+        `)
+        .eq('id', poId)
+        .single();
+
+      if (poError) throw poError;
+
+      // Fetch batches and purchase_items in parallel
+      const [batchRes, piRes] = await Promise.all([
+        supabase
+          .from('barcode_batches')
+          .select(`
+            *,
+            product_group:product_groups(name, group_code, hsn_code),
+            color:colors(name, color_code),
+            size:sizes(name, size_code, sort_order)
+          `)
+          .eq('po_id', poId),
+        supabase
+          .from('purchase_items')
+          .select('design_no, size, order_number, mrp')
+          .eq('po_id', poId),
+      ]);
+
+      if (batchRes.error) throw batchRes.error;
+
+      // Build a lookup: design_no -> { order_number, mrp } from purchase_items
+      // purchase_items hold the ACTUAL invoice MRP entered by the user
+      const piLookup: Record<string, { order_number: string; mrp: number }> = {};
+      (piRes.data || []).forEach((pi: any) => {
+        if (!piLookup[pi.design_no]) {
+          piLookup[pi.design_no] = {
+            order_number: pi.order_number || '',
+            mrp: Number(pi.mrp) || 0,
+          };
+        }
+      });
+
+      // Sort batches by design_no, then by size sort_order, then by color name
+      const batches = (batchRes.data || []).sort((a: any, b: any) => {
+        // 1. Design Number (alphabetical)
+        const designA = String(a.design_no || '').toUpperCase();
+        const designB = String(b.design_no || '').toUpperCase();
+        if (designA !== designB) return designA.localeCompare(designB);
+
+        // 2. Size Sort Order
+        const orderA = a.size?.sort_order ?? 0;
+        const orderB = b.size?.sort_order ?? 0;
+        if (orderA !== orderB) return orderA - orderB;
+
+        // 3. Color Name
+        const colorA = a.color?.name || '';
+        const colorB = b.color?.name || '';
+        return colorA.localeCompare(colorB);
+      });
+
+      const itemsWithQuantity: any[] = [];
+      let globalIdx = 0;
+      const poVendor = po.vendor || po.vendors;
+      batches.forEach((batch: any) => {
+        const qty = (batch.print_quantity !== null && batch.print_quantity !== undefined && batch.print_quantity > 0)
+          ? batch.print_quantity
+          : (batch.total_quantity || 0);
+        // Use MRP from purchase_items (the invoice MRP), fallback to batch.mrp
+        const invoiceMrp = piLookup[batch.design_no]?.mrp || Number(batch.mrp) || 0;
+        const batchOrderNumber = piLookup[batch.design_no]?.order_number || orderNumber;
+        for (let i = 0; i < qty; i++) {
+          // Use a unique key per copy so duplicate barcodes all get selected
+          const uniqueKey = `${batch.barcode_alias_8digit}:${globalIdx}`;
+          globalIdx++;
+          itemsWithQuantity.push({
+            ...batch,
+            barcode_id: batch.barcode_alias_8digit,
+            _unique_key: uniqueKey,
+            product_group: batch.product_group,
+            color: batch.color,
+            size: batch.size,
+            mrp: invoiceMrp,
+            vendor: poVendor,
+            po_id: poId,
+            invoice_number: invoiceNumber,
+            order_number: batchOrderNumber,
+          });
+        }
+      });
+
+      setPOData({
+        id: poId,
+        po_number: po.po_number,
+        invoice_number: invoiceNumber,
+        order_number: orderNumber,
+        vendor: poVendor,
+      });
+
+      setItems(itemsWithQuantity);
+      // Select all using unique keys so every copy is individually tracked
+      setSelectedItems(new Set(itemsWithQuantity.map(item => item._unique_key)));
+    } catch (err) {
+      console.error('Error loading PO items:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const loadBatchItems = async (
+    batchId: string, 
+    quantity: number, 
+    aliasFallback?: string, 
+    designFallback?: string,
+    mrpFallback?: string,
+    productFallback?: string,
+    colorFallback?: string,
+    sizeFallback?: string,
+    vendorFallback?: string,
+    discountTypeFallback?: string,
+    discountValueFallback?: string,
+    groupCodeFallback?: string,
+    costActualFallback?: string
+  ) => {
+    setLoading(true);
+    try {
+      const { data, error } = await supabase
+        .from('barcode_batches')
+        .select(`
+          *,
+          product_group:product_groups(name, group_code, hsn_code),
+          color:colors(name, color_code),
+          size:sizes(name, size_code),
+          vendor:vendors(name, vendor_code),
+          purchase_orders:po_id(id, po_number, invoice_number, order_number)
+        `)
+        .eq('id', batchId)
+        .single();
+
+      if (error) throw error;
+
+      if (data) {
+        const item = normalizeBatch(data);
+        const itemsToPrint = Array(quantity).fill(item);
+        setItems(itemsToPrint);
+        setSelectedItems(new Set([item.barcode_id]));
+      } else if (aliasFallback) {
+        const item = normalizeBatch({
+          barcode_alias_8digit: aliasFallback,
+          design_no: designFallback || '',
+          mrp: parseFloat(mrpFallback || '0'),
+          cost_actual: parseFloat(costActualFallback || '0'),
+          status: 'New',
+          discount_type: discountTypeFallback || null,
+          discount_value: discountValueFallback ? parseFloat(discountValueFallback) : null,
+          product_group: { name: productFallback || '', group_code: groupCodeFallback || '' },
+          color: { name: colorFallback || '' },
+          size: { name: sizeFallback || '' },
+          vendor: { vendor_code: vendorFallback || '' },
+        });
+        setItems(Array(quantity).fill(item));
+        setSelectedItems(new Set([item.barcode_id]));
+      }
+    } catch (err) {
+      console.error('Error loading batch:', err);
+      if (aliasFallback) {
+        const item = normalizeBatch({
+          barcode_alias_8digit: aliasFallback,
+          design_no: designFallback || '',
+          mrp: parseFloat(mrpFallback || '0'),
+          cost_actual: parseFloat(costActualFallback || '0'),
+          status: 'New',
+          discount_type: discountTypeFallback || null,
+          discount_value: discountValueFallback ? parseFloat(discountValueFallback) : null,
+          product_group: { name: productFallback || '', group_code: groupCodeFallback || '' },
+          color: { name: colorFallback || '' },
+          size: { name: sizeFallback || '' },
+          vendor: { vendor_code: vendorFallback || '' },
+        });
+        setItems(Array(quantity).fill(item));
+        setSelectedItems(new Set([item.barcode_id]));
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const loadSingleItem = async (barcodeId: string, quantity: number) => {
+    setLoading(true);
+    try {
+      // Try to find in barcode_batches first (new system)
+      const { data: batchData } = await supabase
+        .from('barcode_batches')
+        .select(`
+          *,
+          product_group:product_groups(name, group_code, hsn_code),
+          color:colors(name, color_code),
+          size:sizes(name, size_code),
+          vendor:vendors(name, vendor_code),
+          purchase_orders:po_id(id, po_number, invoice_number, order_number)
+        `)
+        .eq('barcode_alias_8digit', barcodeId)
+        .maybeSingle();
+
+      if (batchData) {
+        const item = normalizeBatch(batchData);
+        setItems(Array(quantity).fill(item));
+        setSelectedItems(new Set([item.barcode_id]));
+        return;
+      }
+
+      // Fallback to product_items (old system)
+      const { data, error } = await supabase
+        .from('product_items')
+        .select(`
+          *,
+          product_group:product_groups(name, group_code, hsn_code),
+          color:colors(name, color_code),
+          size:sizes(name, size_code),
+          vendor:vendors(name, vendor_code),
+          purchase_orders:po_id(id, po_number, invoice_number, order_number)
+        `)
+        .eq('barcode_id', barcodeId)
+        .single();
+
+      if (error) throw error;
+
+      if (data) {
+        const item = normalizeBatch(data);
+        setItems(Array(quantity).fill(item));
+        setSelectedItems(new Set([item.barcode_id]));
+      }
+    } catch (err) {
+      console.error('Error loading item:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const loadItems = async () => {
+    setLoading(true);
+    try {
+      // Load from barcode_batches (New System)
+      const { data, error } = await supabase
+        .from('barcode_batches')
+        .select(`
+          *,
+          product_group:product_groups(name, group_code, hsn_code),
+          color:colors(name, color_code),
+          size:sizes(name, size_code),
+          vendor:vendors(name, vendor_code),
+          purchase_orders:po_id(id, po_number, invoice_number, order_number)
+        `)
+        .order('created_at', { ascending: false })
+        .limit(100);
+
+      if (error) throw error;
+
+      const mappedItems = (data || []).map((item: any) => normalizeBatch(item));
+
+      setItems(mappedItems);
+    } catch (err) {
+      console.error('Error loading items:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Each item has either _unique_key (from PO load) or falls back to barcode_id
+  const getItemKey = (item: any) => item._unique_key || item.barcode_id;
+
+  const filteredItems = items.filter(item => {
+    const searchLower = searchTerm.toLowerCase();
+    const matchesSearch = (
+      item.barcode_id?.toLowerCase().includes(searchLower) ||
+      item.design_no?.toLowerCase().includes(searchLower) ||
+      item.product_group?.name?.toLowerCase().includes(searchLower)
+    );
+
+    const matchesSize = selectedSizeFilter === 'all' ||
+      item.size?.id === selectedSizeFilter ||
+      item.size_id === selectedSizeFilter;
+
+    return matchesSearch && matchesSize;
+  });
+
+  const toggleItem = (item: any) => {
+    const key = getItemKey(item);
+    const newSelected = new Set(selectedItems);
+    if (newSelected.has(key)) {
+      newSelected.delete(key);
+    } else {
+      newSelected.add(key);
+    }
+    setSelectedItems(newSelected);
+  };
+
+  const selectAll = () => {
+    if (selectedItems.size === filteredItems.length) {
+      setSelectedItems(new Set());
+    } else {
+      setSelectedItems(new Set(filteredItems.map(item => getItemKey(item))));
+    }
+  };
+
+  const saveAuditLog = async (printedItems: any[]) => {
+    if (!ENABLE_BARCODE_PRINT_AUDIT_LOGS) {
+      return;
+    }
+    try {
+      const { data: userData } = await supabase.auth.getUser();
+      const { data: userRecord } = await supabase
+        .from('users')
+        .select('id')
+        .eq('auth_user_id', userData?.user?.id)
+        .maybeSingle();
+
+      const printCounts: Record<string, number> = {};
+      const batchMapping: Record<string, string> = {};
+
+      printedItems.forEach(item => {
+        printCounts[item.barcode_id] = (printCounts[item.barcode_id] || 0) + 1;
+        batchMapping[item.barcode_id] = item.id;
+      });
+
+      const user = userRecord?.id || null;
+      
+      // Execute inserts one by one to ensure they map safely against the API
+      const insertPromises = Object.keys(printCounts).map(barcode_id => 
+        supabase.from('barcode_print_logs').insert({
+          barcode_alias: barcode_id,
+          barcode_batch_id: batchMapping[barcode_id] || null,
+          quantity_printed: printCounts[barcode_id],
+          printed_by: user,
+          reason: poData?.po_number ? `PO: ${poData.po_number}` : 'UI Action'
+        })
+      );
+      
+      await Promise.all(insertPromises);
+    } catch (err) {
+      console.error('Error saving audit log:', err);
+    }
+  };
+
+  const handlePrint = async () => {
+    const printWindow = window.open('', '_blank');
+    if (!printWindow) return;
+
+    // Use unique key for selection when available (PO print), fallback to barcode_id
+    const selectedItemsData = items.filter(item => selectedItems.has(getItemKey(item)));
+
+    // Log in background, don't await
+    if (ENABLE_BARCODE_PRINT_AUDIT_LOGS) {
+      saveAuditLog(selectedItemsData).catch(err => console.error('Background log error:', err));
+    }
+
+    const sizeStyles = {
+      small: { 
+        width: '2.25in', 
+        height: '1.5in',
+        minHeight: '1.5in', 
+        fontSize: '6.5pt', 
+        padding: '5mm', 
+        barcodeWidth: 2, 
+        barcodeHeight: 28,
+        barcodeImgHeight: '15mm'
+      },
+      medium: { width: '70mm', height: '40mm', minHeight: '40mm', fontSize: '8pt', padding: '1mm', barcodeWidth: 2, barcodeHeight: 50, barcodeImgHeight: '20mm' },
+      large: { width: '100mm', height: '60mm', minHeight: '60mm', fontSize: '10pt', padding: '1mm', barcodeWidth: 3, barcodeHeight: 70, barcodeImgHeight: '28mm' }
+    };
+
+    const size = sizeStyles[printSize];
+
+    const barcodeHTML = selectedItemsData.map(item => {
+      const design = item.design_no || '';
+      const priceValue = (() => {
+        const primaryPrice = item.cost_actual ?? item.cost_per_item ?? item.mrp ?? 0;
+        if (item.discount_type && item.discount_value && item.discount_value > 0) {
+          if (item.discount_type === 'percentage') {
+            return primaryPrice - (primaryPrice * item.discount_value / 100);
+          } else {
+            return primaryPrice - item.discount_value;
+          }
+        }
+        return primaryPrice;
+      })();
+      const encodedCost = encodeCostForVendor(priceValue, 'CRAZY WOMEN');
+      
+      const groupCode = item.product_group?.group_code || '';
+      const colorCode = item.color?.color_code || '';
+      const vendorCode = item.vendor?.vendor_code || item.vendor_code || '';
+      const orderNo = item.order_number || '';
+      const secondLine = [groupCode, design, colorCode, vendorCode, encodedCost, orderNo].filter(Boolean).join('-');
+
+      const barcodeDataURL = generateBarcodeDataURL(item.barcode_id, {
+        width: size.barcodeWidth,
+        height: size.barcodeHeight,
+        displayValue: false,
+      });
+
+      const topLine = item.product_group?.name || '';
+
+      const mrp = parseFloat(item.mrp) || 0;
+      let finalPrice = mrp;
+      if (item.discount_type && item.discount_value && item.discount_value > 0) {
+        if (item.discount_type === 'percentage') {
+          finalPrice = mrp - (mrp * item.discount_value / 100);
+        } else {
+          finalPrice = mrp - item.discount_value;
+        }
+      }
+      finalPrice = Math.max(0, finalPrice);
+
+      return `
+      <div style="
+        width: ${size.width};
+        height: ${size.height};
+        border-bottom: 2px solid #000;
+        padding: ${size.padding};
+        padding-bottom: 5mm;
+        margin: 0;
+        page-break-before: always;
+        page-break-inside: avoid;
+        display: flex;
+        flex-direction: column;
+        justify-content: flex-start;
+        align-items: center;
+        font-family: 'Lato', sans-serif;
+        box-sizing: border-box;
+        background: #fff;
+        overflow: hidden;
+        color: #000;
+      ">
+        <div style="text-align: center; width: 100%; margin-bottom: 0.5mm;">
+          <strong style="font-weight: 900; font-size: calc(${size.fontSize} + 1pt); text-transform: uppercase; line-height: 1.1;">${topLine}</strong>
+        </div>
+        <div style="text-align: center; font-family: 'Lato', sans-serif; font-size: ${size.fontSize}; font-weight: 800; letter-spacing: 0.3px; width: 100%; line-height: 1.1; margin-bottom: 0.2mm;">
+          ${secondLine}
+        </div>
+        <div style="text-align: center; width: 100%; line-height: 0; margin-bottom: 0.2mm;">
+          <img src="${barcodeDataURL}" style="width: 98%; height: ${size.barcodeImgHeight}; display: block; margin: 0 auto; object-fit: fill;" alt="Barcode" />
+        </div>
+        <div style="text-align: center; font-family: 'Lato', sans-serif; font-size: ${size.fontSize}; font-weight: 900; letter-spacing: 1px; width: 100%; line-height: 1.1;">
+          ${item.barcode_id || ''}
+        </div>
+        <div style="text-align: center; border-top: 1.5px solid #000; width: 100%; font-size: calc(${size.fontSize} + 1pt); font-weight: 900; padding-top: 1mm; display: flex; justify-content: space-around; align-items: center; letter-spacing: 0.5px; line-height: 1.1; margin-top: auto;">
+          <span style="white-space: nowrap;">SIZE: ${(item.size?.name || '').toUpperCase()}</span>
+          <span style="font-weight: 400; opacity: 0.7;">|</span>
+          <span style="white-space: nowrap;">MRP: \u20B9${finalPrice.toFixed(0)}</span>
+        </div>
+      </div>
+      `;
+    }).join('');
+
+    printWindow.document.write(`
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <title>Print Barcodes</title>
+        <style>
+          @import url('https://fonts.googleapis.com/css2?family=Lato:wght@400;700;900&display=swap');
+          @page {
+            margin: 0;
+            size: auto;
+          }
+          body {
+            margin: 0;
+            padding: 0;
+            font-family: 'Lato', sans-serif;
+          }
+          @media print {
+            body { -webkit-print-color-adjust: exact; }
+            .no-print { display: none; }
+          }
+        </style>
+      </head>
+      <body>
+        ${barcodeHTML}
+        <script>
+          window.onload = function() {
+            window.print();
+            setTimeout(() => window.close(), 100);
+          }
+        </script>
+      </body>
+      </html>
+    `);
+    printWindow.document.close();
+  };
+
+  const downloadCSV = () => {
+    const selectedItemsData = items.filter(item => selectedItems.has(item.barcode_id));
+
+    const headers = ['Barcode ID', 'Product Group', 'Design No', 'Color', 'Size', 'MRP', 'Invoice No', 'Order No', 'Status'];
+    const rows = selectedItemsData.map(item => [
+      item.barcode_id,
+      item.product_group?.name || '',
+      item.design_no,
+      item.color?.name || '',
+      item.size?.name || '',
+      item.mrp,
+      item.invoice_number || item.purchase_orders?.invoice_number || '',
+      item.order_number || item.purchase_orders?.order_number || '',
+      item.status || 'New'
+    ]);
+
+    const csv = [headers, ...rows].map(row => row.join(',')).join('\n');
+    const blob = new Blob([csv], { type: 'text/csv' });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `barcodes-${new Date().toISOString().split('T')[0]}.csv`;
+    a.click();
+  };
+
+  return (
+    <div className="max-w-7xl mx-auto">
+      <div className="bg-white rounded-xl shadow-lg p-8">
+        <div className="flex items-center justify-between mb-8">
+          <div className="flex items-center">
+            <BarcodeIcon className="w-8 h-8 text-blue-600 mr-3" />
+            <h2 className="text-3xl font-bold text-gray-800">Barcode Management</h2>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => {
+                const target = sessionStorage.getItem('returnTo') || '#dashboard';
+                window.location.hash = target;
+              }}
+              className="px-4 py-2 bg-gray-100 rounded-lg hover:bg-gray-200"
+              title="Back"
+            >
+              Back
+            </button>
+          <button
+            onClick={loadItems}
+            className="p-3 bg-gray-100 rounded-lg hover:bg-gray-200"
+            title="Refresh"
+          >
+            <RefreshCw className="w-5 h-5 text-gray-700" />
+          </button>
+          </div>
+        </div>
+
+        {poData && (
+          <div className="mb-6 p-4 bg-blue-50 border border-blue-200 rounded-lg">
+            <h3 className="font-semibold text-blue-900 mb-2">Purchase Invoice Details</h3>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
+              <div>
+                <span className="text-blue-700">Invoice Number:</span>
+                <span className="ml-2 font-medium">{poData.po_number}</span>
+              </div>
+              {poData.invoice_number && (
+                <div>
+                  <span className="text-blue-700">Invoice:</span>
+                  <span className="ml-2 font-medium">{poData.invoice_number}</span>
+                </div>
+              )}
+              {poData.order_number && (
+                <div>
+                  <span className="text-blue-700">Order:</span>
+                  <span className="ml-2 font-medium">{poData.order_number}</span>
+                </div>
+              )}
+              <div>
+                <span className="text-blue-700">Vendor:</span>
+                <span className="ml-2 font-medium">{poData.vendor.name}</span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="mb-6 space-y-4">
+          <div className="flex gap-4">
+            <div className="flex-1">
+              <div className="relative">
+                <Search className="absolute left-3 top-3 w-5 h-5 text-gray-400" />
+                <input
+                  type="text"
+                  placeholder="Search by barcode, design number, or product..."
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  className="w-full pl-10 pr-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-sm font-medium text-gray-700">Size:</span>
+            <button
+              onClick={() => setSelectedSizeFilter('all')}
+              className={`px-3 py-1 rounded-full text-sm transition ${
+                selectedSizeFilter === 'all'
+                  ? 'bg-blue-600 text-white'
+                  : 'bg-gray-200 text-gray-700 hover:bg-gray-300'
+              }`}
+            >
+              All ({items.length})
+            </button>
+            {availableSizes.map((size) => {
+              const count = items.filter(item =>
+                item.sizes?.id === size.id || item.size === size.id
+              ).length;
+              return (
+                <button
+                  key={size.id}
+                  onClick={() => setSelectedSizeFilter(size.id)}
+                  className={`px-3 py-1 rounded-full text-sm transition ${
+                    selectedSizeFilter === size.id
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-gray-200 text-gray-700 hover:bg-gray-300'
+                  }`}
+                >
+                  {size.name} ({count})
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-4">
+            <label className="text-sm font-medium text-gray-700">Print Size:</label>
+            <div className="flex gap-2">
+              {(['small', 'medium', 'large'] as const).map((size) => (
+                <button
+                  key={size}
+                  onClick={() => setPrintSize(size)}
+                  className={`px-4 py-2 rounded-lg font-medium transition ${
+                    printSize === size
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                  }`}
+                >
+                  {size.charAt(0).toUpperCase() + size.slice(1)}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {selectedItems.size > 0 && (
+            <div className="flex items-center gap-4 p-4 bg-blue-50 rounded-lg">
+              <span className="text-blue-900 font-medium">
+                {selectedItems.size} item{selectedItems.size !== 1 ? 's' : ''} selected
+              </span>
+              <button
+                onClick={handlePrint}
+                className="px-6 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 flex items-center"
+              >
+                <Printer className="w-5 h-5 mr-2" />
+                Print Labels
+              </button>
+              <button
+                onClick={downloadCSV}
+                className="px-6 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 flex items-center"
+              >
+                <Download className="w-5 h-5 mr-2" />
+                Export CSV
+              </button>
+              <button
+                onClick={() => setSelectedItems(new Set())}
+                className="px-4 py-2 text-gray-700 hover:text-gray-900"
+              >
+                Clear Selection
+              </button>
+            </div>
+          )}
+        </div>
+
+        {loading ? (
+          <div className="flex justify-center py-12">
+            <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full">
+              <thead>
+                <tr className="bg-gray-100">
+                  <th className="p-4 text-left">
+                    <input
+                      type="checkbox"
+                      checked={selectedItems.size === filteredItems.length && filteredItems.length > 0}
+                      onChange={selectAll}
+                      className="w-5 h-5 text-blue-600 rounded focus:ring-2 focus:ring-blue-500"
+                    />
+                  </th>
+                  <th className="p-4 text-left text-sm font-semibold text-gray-700">PREVIEW</th>
+                  <th className="p-4 text-left text-sm font-semibold text-gray-700">BARCODE ID</th>
+                  <th className="p-4 text-left text-sm font-semibold text-gray-700">PRODUCT</th>
+                  <th className="p-4 text-left text-sm font-semibold text-gray-700">DESIGN</th>
+                  <th className="p-4 text-left text-sm font-semibold text-gray-700">COLOR</th>
+                  <th className="p-4 text-left text-sm font-semibold text-gray-700">SIZE</th>
+                   <th className="p-4 text-left text-sm font-semibold text-gray-700">MRP</th>
+                  <th className="p-4 text-left text-sm font-semibold text-gray-700">INVOICE/ORDER</th>
+                  <th className="p-4 text-left text-sm font-semibold text-gray-700">STATUS</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredItems.length === 0 ? (
+                  <tr>
+                    <td colSpan={10} className="p-8 text-center text-gray-500">
+                      {searchTerm ? 'No items found matching your search.' : 'No items available.'}
+                    </td>
+                  </tr>
+                ) : (
+                  filteredItems.map((item) => {
+                    const barcodeImageURL = generateBarcodeDataURL(item.barcode_id, {
+                      width: 2,
+                      height: 40,
+                      displayValue: false,
+                    });
+
+                    const design = item.design_no || '';
+                    const priceValue = (() => {
+                      const primaryPrice = item.cost_actual ?? item.cost_per_item ?? item.mrp ?? 0;
+                      if (item.discount_type && item.discount_value && item.discount_value > 0) {
+                        if (item.discount_type === 'percentage') {
+                          return primaryPrice - (primaryPrice * item.discount_value / 100);
+                        } else {
+                          return primaryPrice - item.discount_value;
+                        }
+                      }
+                      return primaryPrice;
+                    })();
+                    const encodedCost = encodeCostForVendor(priceValue, 'CRAZY WOMEN');
+                    
+                    const groupCode = item.product_group?.group_code || '';
+                    const colorCode = item.color?.color_code || '';
+                    const vendorCode = item.vendor?.vendor_code || item.vendor_code || '';
+                    const orderNo = item.order_number || '';
+                    const secondLine = [groupCode, design, colorCode, vendorCode, encodedCost, orderNo].filter(Boolean).join('-');
+
+                    const topLine = item.product_group?.name || '';
+
+                    return (
+                      <tr key={getItemKey(item)} className="border-b hover:bg-gray-50">
+                        <td className="p-4">
+                          <input
+                            type="checkbox"
+                            checked={selectedItems.has(getItemKey(item))}
+                            onChange={() => toggleItem(item)}
+                            className="w-5 h-5 text-blue-600 rounded focus:ring-2 focus:ring-blue-500"
+                          />
+                        </td>
+                        <td className="p-4">
+                          <div className="bg-white p-2 rounded border-2 border-gray-800 flex flex-col items-center gap-0.5" style={{ minWidth: '140px' }}>
+                            <div className="text-[8px] font-extrabold uppercase truncate w-full text-center">
+                              {topLine}
+                            </div>
+                            <div className="text-[7px] font-mono font-black truncate w-full text-center">
+                              {secondLine}
+                            </div>
+                            {barcodeImageURL ? (
+                              <img src={barcodeImageURL} alt="Barcode" className="h-8 object-contain" />
+                            ) : (
+                              <span className="text-[8px] text-red-500">Error</span>
+                            )}
+                            <div className="text-[8px] font-mono font-bold">
+                              {item.barcode_id}
+                            </div>
+                             <div className="text-[8px] font-black border-t border-gray-200 w-full text-center pt-0.5">
+                               Size: {item.size?.name || ''} | {(() => {
+                                 const mrp = parseFloat(item.mrp) || 0;
+                                 let finalPrice = mrp;
+                                 if (item.discount_type && item.discount_value && item.discount_value > 0) {
+                                   if (item.discount_type === 'percentage') {
+                                     finalPrice = mrp - (mrp * item.discount_value / 100);
+                                   } else {
+                                     finalPrice = mrp - item.discount_value;
+                                   }
+                                 }
+                                 return (
+                                   <>
+                                     MRP : <span className="text-gray-900 font-extrabold">₹{Math.max(0, finalPrice).toFixed(0)}</span>
+                                   </>
+                                 );
+                               })()}
+                             </div>
+                          </div>
+                        </td>
+                        <td className="p-4 font-mono text-sm">{item.barcode_id}</td>
+                        <td className="p-4 text-sm">{item.product_group?.name || 'N/A'}</td>
+                        <td className="p-4 text-sm">{item.design_no}</td>
+                        <td className="p-4 text-sm">{item.color?.name || 'N/A'}</td>
+                        <td className="p-4 text-sm">{item.size?.name || 'N/A'}</td>
+                         <td className="p-4 text-sm font-semibold">
+                            {(() => {
+                              const mrp = parseFloat(item.mrp) || 0;
+                              if (item.discount_type && item.discount_value && item.discount_value > 0) {
+                                let finalPrice = mrp;
+                                if (item.discount_type === 'percentage') {
+                                  finalPrice = mrp - (mrp * item.discount_value / 100);
+                                } else {
+                                  finalPrice = mrp - item.discount_value;
+                                }
+                                return (
+                                  <div>
+                                    <span className="line-through text-gray-400 text-xs block">₹{mrp.toFixed(2)}</span>
+                                    <span className="text-red-600">₹{finalPrice.toFixed(2)}</span>
+                                  </div>
+                                );
+                              }
+                              return `₹${mrp.toFixed(2)}`;
+                            })()}
+                         </td>
+                        <td className="p-4 text-xs text-gray-600">
+                          {(() => {
+                            const orderNo = item.order_number || item.purchase_orders?.order_number;
+                            const invoiceNo = item.invoice_number || item.purchase_orders?.invoice_number;
+                            if (orderNo) return <div>Ord: {orderNo}</div>;
+                            if (invoiceNo) return <div>Inv: {invoiceNo}</div>;
+                            return '-';
+                          })()}
+                        </td>
+                        <td className="p-4">
+                          <span className={`px-3 py-1 rounded-full text-xs font-medium ${
+                            item.status === 'Available' ? 'bg-green-100 text-green-800' :
+                            item.status === 'Sold' ? 'bg-gray-100 text-gray-800' :
+                            item.status === 'Booked' ? 'bg-yellow-100 text-yellow-800' :
+                            item.status ? 'bg-red-100 text-red-800' : 'bg-blue-100 text-blue-800'
+                          }`}>
+                            {item.status || 'New'}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
